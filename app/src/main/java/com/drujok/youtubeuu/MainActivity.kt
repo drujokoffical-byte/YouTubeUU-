@@ -221,14 +221,10 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     }
 
     // Если открыт плеер — показываем полноэкранный экран как в YouTube
-    AnimatedVisibility(
-        visible = activeVideo != null,
-        enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(280)) + fadeIn(),
-        exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(220)) + fadeOut()
-    ) {
-        activeVideo?.let { video ->
-            BackHandler { activeVideo = null }
-            YouTubePlayerScreen(
+    if (activeVideo != null) {
+        val video = activeVideo!!
+        BackHandler { activeVideo = null }
+        YouTubePlayerScreen(
             video = video,
             isFavorite = favorites.any { it.id == video.id },
             upNext = feedVideos.filter { it.id != video.id },
@@ -238,9 +234,7 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
             onCopyLink = { copyVideoLink(context, video) },
             onOpenVideo = { openVideo(it) }
         )
-        }
-    }
-    if (activeVideo != null) return
+        return
     }
 
     Scaffold(
