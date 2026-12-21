@@ -478,40 +478,55 @@ fun YouTubeWebPlayer(videoId: String) {
 }
 
 private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
-    // 1. YouTube InnerTube API (как работают NewPipe / Grayjay — напрямую, без аккаунта)
-    try {
-        val url = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 9000
-            readTimeout = 9000
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 14) gzip")
-        }
-        val body = JSONObject().apply {
-            put("videoId", videoId)
-            put("context", JSONObject().apply {
-                put("client", JSONObject().apply {
-                    put("clientName", "ANDROID")
-                    put("clientVersion", "19.09.37")
-                    put("androidSdkVersion", 34)
-                    put("hl", "ru")
-                    put("gl", "UA")
-                })
-            })
-        }
-        OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-        val resp = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
-        val formats = JSONObject(resp).optJSONObject("streamingData")?.optJSONArray("formats")
-        if (formats != null) {
-            for (i in formats.length() - 1 downTo 0) {
-                val u = formats.getJSONObject(i).optString("url")
-                if (u.isNotEmpty()) return@withContext u
+    // 1. InnerTube IOS (часто работает без poToken и без аккаунта)
+    val clients = listOf(
+        Triple("IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
+        Triple("ANDROID_VR", "1.56.21", "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US; Quest 3)"),
+        Triple("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip")
+    )
+
+    for ((cName, cVer, ua) in clients) {
+        try {
+            val url = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("User-Agent", ua)
             }
-        }
-    } catch (_: Exception) {}
+            val body = JSONObject().apply {
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+                put("context", JSONObject().apply {
+                    put("client", JSONObject().apply {
+                        put("clientName", cName)
+                        put("clientVersion", cVer)
+                        put("hl", "ru")
+                        put("gl", "UA")
+                    })
+                })
+            }
+            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+            val resp = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val streamingData = JSONObject(resp).optJSONObject("streamingData") ?: continue
+            // Сначала проверяем HLS (лучше всего играет в ExoPlayer)
+            val hls = streamingData.optString("hlsManifestUrl")
+            if (hls.isNotEmpty()) return@withContext hls
+            // Потом обычные форматы MP4 (аудио + видео)
+            val formats = streamingData.optJSONArray("formats")
+            if (formats != null) {
+                for (i in formats.length() - 1 downTo 0) {
+                    val u = formats.getJSONObject(i).optString("url")
+                    if (u.isNotEmpty()) return@withContext u
+                }
+            }
+        } catch (_: Exception) {}
+    }
 
     // 2. Резерв: Piped API
     for (host in PIPED_INSTANCES) {
@@ -536,6 +551,8 @@ private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext
     for (host in INVIDIOUS_INSTANCES) {
         try {
             val obj = JSONObject(httpGet("$host/api/v1/videos/$videoId"))
+            val hls = obj.optString("hlsUrl")
+            if (hls.isNotEmpty()) return@withContext hls
             val streams = obj.optJSONArray("formatStreams")
             if (streams != null && streams.length() > 0) {
                 val u = streams.getJSONObject(streams.length() - 1).optString("url")
