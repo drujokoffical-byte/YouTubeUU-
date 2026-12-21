@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -156,7 +157,7 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     var currentTab by remember { mutableStateOf(0) } // 0=Лента, 1=Избранное, 2=История, 3=Настройки
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("Тренды") }
-    var region by remember { mutableStateOf(store.getString("region", "UA")) }
+    var region by remember { mutableStateOf(store.getString("region", "RU")) }
 
     var feedVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var favorites by remember { mutableStateOf(store.loadList("favorites")) }
@@ -165,6 +166,8 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     var isLoading by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var activeVideo by remember { mutableStateOf<VideoItem?>(null) }
+    var webOverlayTitle by remember { mutableStateOf<String?>(null) }
+    var webOverlayUrl by remember { mutableStateOf<String?>(null) }
 
     val categories = listOf("Тренды", "Музыка", "Игры", "Linux", "Наука")
 
@@ -229,6 +232,16 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     }
 
     // Если открыт плеер — показываем полноэкранный экран как в YouTube
+    if (webOverlayUrl != null) {
+        BackHandler { webOverlayUrl = null }
+        WebBrowserScreen(
+            title = webOverlayTitle ?: "YouTube",
+            startUrl = webOverlayUrl!!,
+            onBack = { webOverlayUrl = null }
+        )
+        return
+    }
+
     if (activeVideo != null) {
         val video = activeVideo!!
         BackHandler { activeVideo = null }
@@ -312,7 +325,42 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             if (currentTab == 3) {
-                SettingsTab(themeMode, region, onThemeChange) { region = it; store.putString("region", it) }
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                webOverlayTitle = "Вход в Google"
+                                webOverlayUrl = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com/"
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Person, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Войти")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                webOverlayTitle = "Мои рекомендации"
+                                webOverlayUrl = "https://m.youtube.com/"
+                            }
+                        ) {
+                            Text("Рекомендации")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                CookieManager.getInstance().removeAllCookies(null)
+                                CookieManager.getInstance().flush()
+                                Toast.makeText(context, "Вы вышли из аккаунта", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Logout, "Выйти")
+                        }
+                    }
+                    SettingsTab(themeMode, region, onThemeChange) { region = it; store.putString("region", it) }
+                }
             } else {
                 val listToShow = when (currentTab) { 0 -> feedVideos; 1 -> favorites; else -> history }
                 when {
@@ -375,7 +423,16 @@ fun YouTubePlayerScreen(
                 Column(Modifier.padding(16.dp)) {
                     Text(video.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
-                    Text("${video.author} • ${formatViews(video.views)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val ctx = LocalContext.current
+                    Text(
+                        "${video.author} • ${formatViews(video.views)}  → Канал",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clickable {
+                            val q = URLEncoder.encode(video.author, "UTF-8")
+                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://m.youtube.com/results?search_query=$q&sp=EgIQAg%253D%253D")))
+                        }
+                    )
                     Spacer(Modifier.height(14.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
@@ -519,6 +576,11 @@ private class SimpleDownloader : Downloader() {
                 if (vals.isNotEmpty()) setRequestProperty(k, vals.joinToString(", "))
             }
             setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+            val cookie = CookieManager.getInstance().getCookie(request.url())
+                ?: CookieManager.getInstance().getCookie("https://www.youtube.com")
+            if (!cookie.isNullOrEmpty()) {
+                setRequestProperty("Cookie", cookie)
+            }
             if (request.dataToSend() != null) {
                 doOutput = true
                 outputStream.use { it.write(request.dataToSend()) }
@@ -541,7 +603,7 @@ private var newPipeInitialized = false
 private suspend fun fetchDirectStreamUrl(videoId: String): Pair<String?, String?> = withContext(Dispatchers.IO) {
     try {
         if (!newPipeInitialized) {
-            NewPipe.init(SimpleDownloader(), Localization("ru", "UA"))
+            NewPipe.init(SimpleDownloader(), Localization("ru", "RU"))
             newPipeInitialized = true
         }
         val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
@@ -741,5 +803,45 @@ private fun downloadVideoFile(context: Context, title: String, streamUrl: String
         Toast.makeText(context, "Скачивание началось → Загрузки", Toast.LENGTH_SHORT).show()
     } catch (e: Exception) {
         Toast.makeText(context, "Ошибка скачивания: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun WebBrowserScreen(title: String, startUrl: String, onBack: () -> Unit) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Rounded.ArrowBack, "Назад")
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            TextButton(onClick = {
+                CookieManager.getInstance().flush()
+                Toast.makeText(context, "Сессия сохранена", Toast.LENGTH_SHORT).show()
+                onBack()
+            }) {
+                Text("Готово")
+            }
+        }
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    webChromeClient = WebChromeClient()
+                    webViewClient = WebViewClient()
+                    loadUrl(startUrl)
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
