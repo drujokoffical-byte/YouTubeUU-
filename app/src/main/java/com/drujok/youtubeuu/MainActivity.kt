@@ -424,24 +424,37 @@ fun YouTubePlayerScreen(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun YouTubeWebPlayer(videoId: String) {
-    val embedUrl = "https://www.youtube-nocookie.com/embed/$videoId?autoplay=1&playsinline=1&rel=0&modestbranding=1"
-    val headers = mapOf("Referer" to "https://www.youtube.com")
+    val watchUrl = "https://m.youtube.com/watch?v=$videoId"
+    val hideUiJs = """
+        (function() {
+            var style = document.createElement(style);
+            document.head.appendChild(style);
+        })();
+    """.trimIndent()
 
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.databaseEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                 webChromeClient = WebChromeClient()
-                webViewClient = WebViewClient()
-                loadUrl(embedUrl, headers)
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        view?.evaluateJavascript(hideUiJs, null)
+                    }
+                }
+                loadUrl(watchUrl)
             }
         },
         update = { webView ->
-            webView.loadUrl(embedUrl, headers)
+            if (webView.url != watchUrl) {
+                webView.loadUrl(watchUrl)
+            }
         },
         modifier = Modifier.fillMaxSize()
     )
