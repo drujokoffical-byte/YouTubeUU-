@@ -393,7 +393,7 @@ fun YouTubePlayerScreen(
                                 onClick = {
                                     isDownloading = true
                                     scope.launch {
-                                        val url = fetchDirectStreamUrl(video.id)
+                                        val (url, _) = fetchDirectStreamUrl(video.id)
                                         if (url != null) {
                                             downloadVideoFile(context, video.title, url)
                                         } else {
@@ -479,13 +479,14 @@ fun YouTubeWebPlayer(videoId: String) {
     LaunchedEffect(videoId) {
         isLoading = true
         errorMsg = null
-        streamUrl = fetchDirectStreamUrl(videoId)
+        val (url, err) = fetchDirectStreamUrl(videoId)
+        streamUrl = url
         if (streamUrl != null) {
             exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl!!))
             exoPlayer.prepare()
             exoPlayer.play()
         } else {
-            errorMsg = "Поток не найден (попробуй VPN или кнопку Браузер)"
+            errorMsg = err ?: "Поток не найден"
         }
         isLoading = false
     }
@@ -537,7 +538,7 @@ private class SimpleDownloader : Downloader() {
 
 private var newPipeInitialized = false
 
-private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
+private suspend fun fetchDirectStreamUrl(videoId: String): Pair<String?, String?> = withContext(Dispatchers.IO) {
     try {
         if (!newPipeInitialized) {
             NewPipe.init(SimpleDownloader(), Localization("ru", "UA"))
@@ -545,17 +546,17 @@ private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext
         }
         val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
         // Сначала пробуем HLS (отлично работает в ExoPlayer)
-        if (!info.hlsUrl.isNullOrEmpty()) return@withContext info.hlsUrl
+        if (!info.hlsUrl.isNullOrEmpty()) return@withContext info.hlsUrl to null
         // Потом обычные MP4-потоки (видео + звук)
         val best = info.videoStreams.maxByOrNull { it.height } ?: info.videoStreams.firstOrNull()
-        if (best != null && !best.content.isNullOrEmpty()) return@withContext best.content
+        if (best != null && !best.content.isNullOrEmpty()) return@withContext best.content to null
         // Если есть только аудио
         val audio = info.audioStreams.firstOrNull()
-        if (audio != null && !audio.content.isNullOrEmpty()) return@withContext audio.content
+        if (audio != null && !audio.content.isNullOrEmpty()) return@withContext audio.content to null
     } catch (e: Exception) {
-        e.printStackTrace()
+        return@withContext null to "${e.javaClass.simpleName}: ${e.message}"
     }
-    null
+    null to "Поток пустой"
 }
 
 @Composable
