@@ -18,6 +18,12 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import java.io.OutputStreamWriter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -215,9 +221,14 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     }
 
     // Если открыт плеер — показываем полноэкранный экран как в YouTube
-    activeVideo?.let { video ->
-        BackHandler { activeVideo = null }
-        YouTubePlayerScreen(
+    AnimatedVisibility(
+        visible = activeVideo != null,
+        enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(280)) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(220)) + fadeOut()
+    ) {
+        activeVideo?.let { video ->
+            BackHandler { activeVideo = null }
+            YouTubePlayerScreen(
             video = video,
             isFavorite = favorites.any { it.id == video.id },
             upNext = feedVideos.filter { it.id != video.id },
@@ -227,7 +238,9 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
             onCopyLink = { copyVideoLink(context, video) },
             onOpenVideo = { openVideo(it) }
         )
-        return
+        }
+    }
+    if (activeVideo != null) return
     }
 
     Scaffold(
@@ -421,55 +434,122 @@ fun YouTubePlayerScreen(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun YouTubeWebPlayer(videoId: String) {
-    // Без аккаунта: используем веб-плееры без проверки "вы не бот"
-    val playerUrls = listOf(
-        "https://piped.video/embed/$videoId",
-        "https://inv.nadeko.net/embed/$videoId",
-        "https://www.youtube-nocookie.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
-    )
-    var currentUrl by remember(videoId) { mutableStateOf(playerUrls[0]) }
+    val context = LocalContext.current
+    var streamUrl by remember(videoId) { mutableStateOf<String?>(null) }
+    var isLoading by remember(videoId) { mutableStateOf(true) }
+    var errorMsg by remember(videoId) { mutableStateOf<String?>(null) }
 
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
+    val exoPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = true
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { exoPlayer.release() }
+    }
+
+    LaunchedEffect(videoId) {
+        isLoading = true
+        errorMsg = null
+        streamUrl = fetchDirectStreamUrl(videoId)
+        if (streamUrl != null) {
+            exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl!!))
+            exoPlayer.prepare()
+            exoPlayer.play()
+        } else {
+            errorMsg = "Поток не найден (попробуй VPN или кнопку Браузер)"
+        }
+        isLoading = false
+    }
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim), contentAlignment = Alignment.Center) {
+        when {
+            isLoading -> CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            errorMsg != null -> Text(errorMsg!!, color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.padding(16.dp))
+            else -> AndroidView(
                 factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.databaseEnabled = true
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                        webChromeClient = WebChromeClient()
-                        webViewClient = WebViewClient()
-                        loadUrl(currentUrl)
+                    PlayerView(ctx).apply {
+                        player = exoPlayer
+                        useController = true
                     }
                 },
-                update = { webView ->
-                    if (webView.url != currentUrl) {
-                        webView.loadUrl(currentUrl)
-                    }
-                },
+                update = { it.player = exoPlayer },
                 modifier = Modifier.fillMaxSize()
             )
         }
-        // Переключатель источника, если один сервер не грузит
-        Row(
-            modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
-        ) {
-            listOf("Piped", "Invidious", "YT NoCookie").forEachIndexed { idx, label ->
-                FilterChip(
-                    selected = currentUrl == playerUrls[idx],
-                    onClick = { currentUrl = playerUrls[idx] },
-                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
-                )
+    }
+}
+
+private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
+    // 1. YouTube InnerTube API (как работают NewPipe / Grayjay — напрямую, без аккаунта)
+    try {
+        val url = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 9000
+            readTimeout = 9000
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 14) gzip")
+        }
+        val body = JSONObject().apply {
+            put("videoId", videoId)
+            put("context", JSONObject().apply {
+                put("client", JSONObject().apply {
+                    put("clientName", "ANDROID")
+                    put("clientVersion", "19.09.37")
+                    put("androidSdkVersion", 34)
+                    put("hl", "ru")
+                    put("gl", "UA")
+                })
+            })
+        }
+        OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+        val resp = conn.inputStream.bufferedReader().use { it.readText() }
+        conn.disconnect()
+        val formats = JSONObject(resp).optJSONObject("streamingData")?.optJSONArray("formats")
+        if (formats != null) {
+            for (i in formats.length() - 1 downTo 0) {
+                val u = formats.getJSONObject(i).optString("url")
+                if (u.isNotEmpty()) return@withContext u
             }
         }
+    } catch (_: Exception) {}
+
+    // 2. Резерв: Piped API
+    for (host in PIPED_INSTANCES) {
+        try {
+            val obj = JSONObject(httpGet("$host/streams/$videoId"))
+            val hls = obj.optString("hls")
+            if (hls.isNotEmpty()) return@withContext hls
+            val videos = obj.optJSONArray("videoStreams")
+            if (videos != null) {
+                for (i in 0 until videos.length()) {
+                    val v = videos.getJSONObject(i)
+                    if (!v.optBoolean("videoOnly", true)) {
+                        val u = v.optString("url")
+                        if (u.isNotEmpty()) return@withContext u
+                    }
+                }
+            }
+        } catch (_: Exception) {}
     }
+
+    // 3. Резерв: Invidious API
+    for (host in INVIDIOUS_INSTANCES) {
+        try {
+            val obj = JSONObject(httpGet("$host/api/v1/videos/$videoId"))
+            val streams = obj.optJSONArray("formatStreams")
+            if (streams != null && streams.length() > 0) {
+                val u = streams.getJSONObject(streams.length() - 1).optString("url")
+                if (u.isNotEmpty()) return@withContext u
+            }
+        } catch (_: Exception) {}
+    }
+    null
 }
 
 @Composable
