@@ -386,6 +386,29 @@ fun YouTubePlayerScreen(
                             }
                         }
                         item {
+                            val scope = rememberCoroutineScope()
+                            var isDownloading by remember(video.id) { mutableStateOf(false) }
+                            FilledTonalButton(
+                                enabled = !isDownloading,
+                                onClick = {
+                                    isDownloading = true
+                                    scope.launch {
+                                        val url = fetchDirectStreamUrl(video.id)
+                                        if (url != null) {
+                                            downloadVideoFile(context, video.title, url)
+                                        } else {
+                                            Toast.makeText(context, "Не удалось получить ссылку для скачивания", Toast.LENGTH_SHORT).show()
+                                        }
+                                        isDownloading = false
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Download, null)
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isDownloading) "Поиск..." else "Скачать")
+                            }
+                        }
+                        item {
                             FilledTonalButton(onClick = onShare) {
                                 Icon(Icons.Rounded.Share, null)
                                 Spacer(Modifier.width(6.dp))
@@ -701,4 +724,21 @@ private fun formatViews(views: Long): String = when {
     views >= 1_000 -> "${views / 1_000} тыс."
     views > 0 -> "$views"
     else -> "YouTube"
+}
+
+private fun downloadVideoFile(context: Context, title: String, streamUrl: String) {
+    try {
+        val safeName = title.replace(Regex("[^a-zA-Z0-9а-яА-ЯёЁ _-]"), "").trim().take(50).ifEmpty { "youtubeuu_video" }
+        val ext = if (streamUrl.contains(".m3u8")) "m3u8" else "mp4"
+        val request = DownloadManager.Request(Uri.parse(streamUrl))
+            .setTitle(title)
+            .setDescription("Скачивание из YouTubeUU")
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "$safeName.$ext")
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        dm.enqueue(request)
+        Toast.makeText(context, "Скачивание началось → Загрузки", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) {
+        Toast.makeText(context, "Ошибка скачивания: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
 }
