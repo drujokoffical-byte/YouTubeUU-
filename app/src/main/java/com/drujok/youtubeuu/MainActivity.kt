@@ -1,5 +1,6 @@
 package com.drujok.youtubeuu
 
+import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,8 +10,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,10 +40,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackParameters
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -57,7 +59,11 @@ data class VideoItem(
     val thumbnailUrl: String
 )
 
-data class StreamOption(val quality: String, val url: String, val isAudio: Boolean = false)
+val PIPED_INSTANCES = listOf(
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee"
+)
 
 val INVIDIOUS_INSTANCES = listOf(
     "https://inv.nadeko.net",
@@ -137,7 +143,6 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("Тренды") }
     var region by remember { mutableStateOf(store.getString("region", "UA")) }
-    var preferredHost by remember { mutableStateOf(store.getString("host", INVIDIOUS_INSTANCES.first())) }
 
     var feedVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var favorites by remember { mutableStateOf(store.loadList("favorites")) }
@@ -145,15 +150,9 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
 
     var isLoading by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
-
     var activeVideo by remember { mutableStateOf<VideoItem?>(null) }
-    var streamOptions by remember { mutableStateOf<List<StreamOption>>(emptyList()) }
-    var selectedStream by remember { mutableStateOf<StreamOption?>(null) }
-    var playbackSpeed by remember { mutableStateOf(1f) }
-    var isStreamLoading by remember { mutableStateOf(false) }
 
     val categories = listOf("Тренды", "Музыка", "Игры", "Код", "Linux", "Наука")
-    val hostsOrder = remember(preferredHost) { listOf(preferredHost) + INVIDIOUS_INSTANCES.filter { it != preferredHost } }
 
     fun loadVideos(query: String? = null) {
         scope.launch {
@@ -161,12 +160,12 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
             errorText = null
             try {
                 feedVideos = if (query.isNullOrBlank() || query == "Тренды") {
-                    fetchTrending(hostsOrder, region)
+                    fetchTrending(region)
                 } else {
-                    searchVideos(hostsOrder, query)
+                    searchVideos(query)
                 }
             } catch (e: Exception) {
-                errorText = "Ошибка сети: ${e.message}"
+                errorText = "Не удалось загрузить: ${e.message}"
             } finally {
                 isLoading = false
             }
@@ -175,19 +174,16 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
 
     fun openVideo(video: VideoItem) {
         activeVideo = video
-        streamOptions = emptyList()
-        selectedStream = null
-        playbackSpeed = 1f
-        isStreamLoading = true
         val updatedHistory = listOf(video) + history.filter { it.id != video.id }
         history = updatedHistory
         store.saveList("history", updatedHistory)
-        scope.launch {
-            val opts = fetchStreamOptions(hostsOrder, video.id)
-            streamOptions = opts
-            selectedStream = opts.firstOrNull { !it.isAudio } ?: opts.firstOrNull()
-            isStreamLoading = false
-        }
+    }
+
+    fun removeFromHistory(video: VideoItem) {
+        val updated = history.filter { it.id != video.id }
+        history = updated
+        store.saveList("history", updated)
+        Toast.makeText(context, "Удалено из истории", Toast.LENGTH_SHORT).show()
     }
 
     fun toggleFavorite(video: VideoItem) {
@@ -198,7 +194,23 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
         Toast.makeText(context, if (exists) "Убрано из избранного" else "Добавлено в избранное", Toast.LENGTH_SHORT).show()
     }
 
-    LaunchedEffect(region, preferredHost) { loadVideos(selectedCategory) }
+    LaunchedEffect(region) { loadVideos(selectedCategory) }
+
+    // Если открыт плеер — показываем полноэкранный экран как в YouTube
+    activeVideo?.let { video ->
+        BackHandler { activeVideo = null }
+        YouTubePlayerScreen(
+            video = video,
+            isFavorite = favorites.any { it.id == video.id },
+            upNext = feedVideos.filter { it.id != video.id },
+            onBack = { activeVideo = null },
+            onFavorite = { toggleFavorite(video) },
+            onShare = { shareVideo(context, video) },
+            onCopyLink = { copyVideoLink(context, video) },
+            onOpenVideo = { openVideo(it) }
+        )
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -217,10 +229,6 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
                         leadingIcon = { Icon(Icons.Rounded.Search, null) },
                         trailingIcon = {
                             if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = ""; loadVideos(selectedCategory) }) {
-                                    Icon(Icons.Rounded.Close, "Очистить")
-                                }
-                            } else {
                                 IconButton(onClick = { loadVideos(searchQuery) }) {
                                     Icon(Icons.Rounded.ArrowForward, "Найти")
                                 }
@@ -254,7 +262,7 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
                                 history = emptyList()
                                 store.saveList("history", emptyList())
                                 Toast.makeText(context, "История очищена", Toast.LENGTH_SHORT).show()
-                            }) { Icon(Icons.Rounded.DeleteSweep, "Очистить") }
+                            }) { Icon(Icons.Rounded.DeleteSweep, "Очистить всё") }
                         }
                     }
                 )
@@ -269,76 +277,9 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
             }
         }
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            activeVideo?.let { video ->
-                val isFav = favorites.any { it.id == video.id }
-                Card(modifier = Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(20.dp)) {
-                    Column {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.scrim),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            when {
-                                isStreamLoading -> CircularProgressIndicator()
-                                selectedStream != null -> ExoPlayerBox(selectedStream!!.url, playbackSpeed)
-                                else -> Text("Поток недоступен", color = MaterialTheme.colorScheme.onPrimary)
-                            }
-                        }
-                        LazyRow(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            items(streamOptions) { opt ->
-                                FilterChip(
-                                    selected = selectedStream?.url == opt.url,
-                                    onClick = { selectedStream = opt },
-                                    label = { Text(opt.quality) }
-                                )
-                            }
-                            items(listOf(0.75f, 1f, 1.25f, 1.5f, 2f)) { spd ->
-                                AssistChip(
-                                    onClick = { playbackSpeed = spd },
-                                    label = { Text(if (spd == 1f) "1x" else "${spd}x") },
-                                    colors = AssistChipDefaults.assistChipColors(
-                                        containerColor = if (playbackSpeed == spd) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-                                    )
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(video.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text(video.author, style = MaterialTheme.typography.bodySmall)
-                            }
-                            IconButton(onClick = { toggleFavorite(video) }) {
-                                Icon(if (isFav) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder, "Избранное")
-                            }
-                            IconButton(onClick = { shareVideo(context, video) }) {
-                                Icon(Icons.Rounded.Share, "Поделиться")
-                            }
-                            IconButton(onClick = { selectedStream?.let { downloadVideo(context, it.url, video.title, it.isAudio) } }) {
-                                Icon(Icons.Rounded.Download, "Скачать")
-                            }
-                            IconButton(onClick = { activeVideo = null; selectedStream = null }) {
-                                Icon(Icons.Rounded.Close, "Закрыть")
-                            }
-                        }
-                    }
-                }
-            }
-
+        Box(Modifier.fillMaxSize().padding(padding)) {
             if (currentTab == 3) {
-                SettingsTab(
-                    themeMode = themeMode,
-                    region = region,
-                    host = preferredHost,
-                    onThemeChange = onThemeChange,
-                    onRegionChange = { region = it; store.putString("region", it) },
-                    onHostChange = { preferredHost = it; store.putString("host", it) }
-                )
+                SettingsTab(themeMode, region, onThemeChange) { region = it; store.putString("region", it) }
             } else {
                 val listToShow = when (currentTab) { 0 -> feedVideos; 1 -> favorites; else -> history }
                 when {
@@ -346,7 +287,7 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
                     currentTab == 0 && errorText != null -> Box(Modifier.fillMaxSize().padding(24.dp), Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(errorText!!, color = MaterialTheme.colorScheme.error)
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(10.dp))
                             Button(onClick = { loadVideos(selectedCategory) }) { Text("Повторить") }
                         }
                     }
@@ -358,8 +299,9 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
                             VideoCard(
                                 video = video,
                                 isFavorite = favorites.any { it.id == video.id },
+                                showDelete = (currentTab == 2),
                                 onFavoriteClick = { toggleFavorite(video) },
-                                onCopyLink = { copyVideoLink(context, video) },
+                                onDeleteClick = { removeFromHistory(video) },
                                 onClick = { openVideo(video) }
                             )
                         }
@@ -371,10 +313,133 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
 }
 
 @Composable
-fun SettingsTab(
-    themeMode: String, region: String, host: String,
-    onThemeChange: (String) -> Unit, onRegionChange: (String) -> Unit, onHostChange: (String) -> Unit
+fun YouTubePlayerScreen(
+    video: VideoItem,
+    isFavorite: Boolean,
+    upNext: List<VideoItem>,
+    onBack: () -> Unit,
+    onFavorite: () -> Unit,
+    onShare: () -> Unit,
+    onCopyLink: () -> Unit,
+    onOpenVideo: (VideoItem) -> Unit
 ) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        // Плеер 16:9 на всю ширину, как в YouTube
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.scrim)) {
+            YouTubeWebPlayer(videoId = video.id)
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
+                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.5f), CircleShape)
+            ) {
+                Icon(Icons.Rounded.KeyboardArrowDown, "Свернуть", tint = MaterialTheme.colorScheme.onPrimary)
+            }
+        }
+
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                Column(Modifier.padding(16.dp)) {
+                    Text(video.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("${video.author} • ${formatViews(video.views)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(14.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            FilledTonalButton(onClick = onFavorite) {
+                                Icon(if (isFavorite) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder, null)
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isFavorite) "Сохранено" else "Сохранить")
+                            }
+                        }
+                        item {
+                            FilledTonalButton(onClick = onShare) {
+                                Icon(Icons.Rounded.Share, null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Поделиться")
+                            }
+                        }
+                        item {
+                            FilledTonalButton(onClick = onCopyLink) {
+                                Icon(Icons.Rounded.Link, null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Ссылка")
+                            }
+                        }
+                        item {
+                            FilledTonalButton(onClick = {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://youtu.be/${video.id}"))
+                                context.startActivity(intent)
+                            }) {
+                                Icon(Icons.Rounded.OpenInNew, null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Браузер")
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider()
+                Text("Далее", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(16.dp))
+            }
+
+            items(upNext.take(15), key = { "next_${it.id}" }) { next ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { onOpenVideo(next) }.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AsyncImage(
+                        model = next.thumbnailUrl, contentDescription = next.title, contentScale = ContentScale.Crop,
+                        modifier = Modifier.width(140.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp))
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(next.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(4.dp))
+                        Text(next.author, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun YouTubeWebPlayer(videoId: String) {
+    val html = """
+        <!DOCTYPE html>
+        <html>
+        <head><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body style="margin:0;padding:0;background:#000;">
+        <iframe width="100%" height="100%" style="position:fixed;top:0;left:0;width:100%;height:100%;border:0;"
+            src="https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
+            allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen>
+        </iframe>
+        </body>
+        </html>
+    """.trimIndent()
+
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                webChromeClient = WebChromeClient()
+                webViewClient = WebViewClient()
+                loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "UTF-8", null)
+            }
+        },
+        update = { webView ->
+            webView.loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "UTF-8", null)
+        },
+        modifier = Modifier.fillMaxSize()
+    )
+}
+
+@Composable
+fun SettingsTab(themeMode: String, region: String, onThemeChange: (String) -> Unit, onRegionChange: (String) -> Unit) {
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
             Text("Тема оформления", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -394,25 +459,14 @@ fun SettingsTab(
                 }
             }
         }
-        item {
-            Text("Основной сервер Invidious", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
-            INVIDIOUS_INSTANCES.forEach { h ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable { onHostChange(h) }.padding(vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(selected = host == h, onClick = { onHostChange(h) })
-                    Spacer(Modifier.width(8.dp))
-                    Text(h.removePrefix("https://"))
-                }
-            }
-        }
     }
 }
 
 @Composable
-fun VideoCard(video: VideoItem, isFavorite: Boolean, onFavoriteClick: () -> Unit, onCopyLink: () -> Unit, onClick: () -> Unit) {
+fun VideoCard(
+    video: VideoItem, isFavorite: Boolean, showDelete: Boolean,
+    onFavoriteClick: () -> Unit, onDeleteClick: () -> Unit, onClick: () -> Unit
+) {
     ElevatedCard(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick), shape = RoundedCornerShape(20.dp)) {
         Column {
             Box {
@@ -436,36 +490,12 @@ fun VideoCard(video: VideoItem, isFavorite: Boolean, onFavoriteClick: () -> Unit
                     Text("${video.author} • ${formatViews(video.views)}", style = MaterialTheme.typography.bodySmall)
                 }
                 IconButton(onClick = onFavoriteClick) { Icon(if (isFavorite) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder, "Избранное") }
-                IconButton(onClick = onCopyLink) { Icon(Icons.Rounded.Link, "Копировать ссылку") }
+                if (showDelete) {
+                    IconButton(onClick = onDeleteClick) { Icon(Icons.Rounded.DeleteOutline, "Удалить из истории") }
+                }
             }
         }
     }
-}
-
-@Composable
-fun ExoPlayerBox(url: String, speed: Float) {
-    val context = LocalContext.current
-    val exoPlayer = remember(url) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(url))
-            prepare()
-            playWhenReady = true
-        }
-    }
-    LaunchedEffect(speed) { exoPlayer.playbackParameters = PlaybackParameters(speed) }
-    DisposableEffect(exoPlayer) { onDispose { exoPlayer.release() } }
-    AndroidView(factory = { PlayerView(it).apply { player = exoPlayer } }, modifier = Modifier.fillMaxSize())
-}
-
-private fun downloadVideo(context: Context, url: String, title: String, isAudio: Boolean) {
-    val safeName = title.replace(Regex("[^a-zA-Z0-9а-яА-Я._- ]"), "_").take(60)
-    val ext = if (isAudio) "m4a" else "mp4"
-    val request = DownloadManager.Request(Uri.parse(url))
-        .setTitle(title)
-        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "$safeName.$ext")
-    (context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-    Toast.makeText(context, "Загрузка начата в Downloads ($ext)", Toast.LENGTH_SHORT).show()
 }
 
 private fun shareVideo(context: Context, video: VideoItem) {
@@ -484,118 +514,75 @@ private fun copyVideoLink(context: Context, video: VideoItem) {
 
 private suspend fun httpGet(urlString: String): String = withContext(Dispatchers.IO) {
     val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 8000; readTimeout = 8000; setRequestProperty("User-Agent", "Mozilla/5.0")
+        connectTimeout = 9000; readTimeout = 9000
+        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
     }
     try { conn.inputStream.bufferedReader().use { it.readText() } } finally { conn.disconnect() }
 }
 
-private val PIPED_INSTANCES = listOf(
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.private.coffee"
-)
-
-private suspend fun fetchTrending(hosts: List<String>, region: String): List<VideoItem> {
-    var lastError: Exception? = null
-    // 1. Сначала пробуем Piped API
+private suspend fun fetchTrending(region: String): List<VideoItem> {
     for (host in PIPED_INSTANCES) {
         try {
-            val arr = JSONArray(httpGet("$host/trending?region=$region"))
-            val list = parsePipedList(arr)
+            val list = parsePipedList(JSONArray(httpGet("$host/trending?region=$region")))
             if (list.isNotEmpty()) return list
-        } catch (e: Exception) { lastError = e }
+        } catch (_: Exception) {}
     }
-    // 2. Резерв: Invidious
-    for (host in hosts) {
-        try { return parseVideoList(JSONArray(httpGet("$host/api/v1/trending?region=$region"))) }
-        catch (e: Exception) { lastError = e }
+    for (host in INVIDIOUS_INSTANCES) {
+        try {
+            val list = parseInvidiousList(JSONArray(httpGet("$host/api/v1/trending?region=$region")))
+            if (list.isNotEmpty()) return list
+        } catch (_: Exception) {}
     }
-    throw lastError ?: Exception("Все серверы (Piped и Invidious) недоступны")
+    return searchVideos("trending music gaming")
 }
 
-private suspend fun searchVideos(hosts: List<String>, query: String): List<VideoItem> {
+private suspend fun searchVideos(query: String): List<VideoItem> {
     val q = URLEncoder.encode(query, "UTF-8")
-    var lastError: Exception? = null
     for (host in PIPED_INSTANCES) {
         try {
-            val obj = JSONObject(httpGet("$host/search?q=$q&filter=videos"))
-            val items = obj.optJSONArray("items") ?: continue
+            val items = JSONObject(httpGet("$host/search?q=$q&filter=videos")).optJSONArray("items") ?: continue
             val list = parsePipedList(items)
             if (list.isNotEmpty()) return list
-        } catch (e: Exception) { lastError = e }
+        } catch (_: Exception) {}
     }
-    for (host in hosts) {
-        try { return parseVideoList(JSONArray(httpGet("$host/api/v1/search?q=$q&type=video"))) }
-        catch (e: Exception) { lastError = e }
+    for (host in INVIDIOUS_INSTANCES) {
+        try {
+            val list = parseInvidiousList(JSONArray(httpGet("$host/api/v1/search?q=$q&type=video")))
+            if (list.isNotEmpty()) return list
+        } catch (_: Exception) {}
     }
-    throw lastError ?: Exception("Ошибка поиска")
+    // Прямой резервный парсинг YouTube HTML
+    val html = httpGet("https://www.youtube.com/results?search_query=$q")
+    return parseYouTubeHtml(html)
 }
 
-private suspend fun fetchStreamOptions(hosts: List<String>, videoId: String): List<StreamOption> {
-    for (host in PIPED_INSTANCES) {
-        try {
-            val obj = JSONObject(httpGet("$host/streams/$videoId"))
-            val list = mutableListOf<StreamOption>()
-            val videos = obj.optJSONArray("videoStreams")
-            if (videos != null) {
-                for (i in 0 until videos.length()) {
-                    val v = videos.getJSONObject(i)
-                    if (!v.optBoolean("videoOnly", true)) {
-                        val url = v.optString("url")
-                        if (url.isNotEmpty()) list.add(StreamOption(v.optString("quality", "MP4"), url, false))
-                    }
-                }
-            }
-            val audios = obj.optJSONArray("audioStreams")
-            if (audios != null && audios.length() > 0) {
-                val url = audios.getJSONObject(0).optString("url")
-                if (url.isNotEmpty()) list.add(StreamOption("Аудио", url, true))
-            }
-            if (list.isNotEmpty()) return list
-        } catch (_: Exception) {}
+private fun parseYouTubeHtml(html: String): List<VideoItem> = buildList {
+    val regex = Regex("\"videoId\":\"([a-zA-Z0-9_-]{11})\".*?\"title\":\\{\"runs\":\\[\\{\"text\":\"(.*?)\"")
+    val seen = mutableSetOf<String>()
+    for (m in regex.findAll(html)) {
+        val id = m.groupValues[1]
+        if (!seen.add(id)) continue
+        val title = m.groupValues[2].replace("\\u0026", "&").replace("\\\"", "\"")
+        add(VideoItem(id, title, "YouTube", 0L, 0, "https://i.ytimg.com/vi/$id/hqdefault.jpg"))
+        if (size >= 25) break
     }
-    for (host in hosts) {
-        try {
-            val obj = JSONObject(httpGet("$host/api/v1/videos/$videoId"))
-            val list = mutableListOf<StreamOption>()
-            val streams = obj.optJSONArray("formatStreams")
-            if (streams != null) {
-                for (i in 0 until streams.length()) {
-                    val s = streams.getJSONObject(i)
-                    val url = s.optString("url")
-                    if (url.isNotEmpty()) list.add(StreamOption(s.optString("qualityLabel", "MP4"), url, false))
-                }
-            }
-            if (list.isNotEmpty()) return list
-        } catch (_: Exception) {}
-    }
-    return emptyList()
 }
 
 private fun parsePipedList(arr: JSONArray): List<VideoItem> = buildList {
     for (i in 0 until arr.length()) {
         val o = arr.getJSONObject(i)
-        val rawUrl = o.optString("url")
-        val id = rawUrl.substringAfter("v=").substringBefore("&")
+        val id = o.optString("url").substringAfter("v=").substringBefore("&")
         if (id.isEmpty()) continue
-        add(VideoItem(
-            id = id,
-            title = o.optString("title", "Без названия"),
-            author = o.optString("uploaderName", "Автор"),
-            views = o.optLong("views", 0L),
-            lengthSeconds = o.optInt("duration", 0),
-            thumbnailUrl = o.optString("thumbnail", "https://i.ytimg.com/vi/$id/hqdefault.jpg")
-        ))
+        add(VideoItem(id, o.optString("title", "Без названия"), o.optString("uploaderName", "Автор"), o.optLong("views", 0L), o.optInt("duration", 0), o.optString("thumbnail", "https://i.ytimg.com/vi/$id/hqdefault.jpg")))
     }
 }
 
-private fun parseVideoList(arr: JSONArray): List<VideoItem> = buildList {
+private fun parseInvidiousList(arr: JSONArray): List<VideoItem> = buildList {
     for (i in 0 until arr.length()) {
         val o = arr.getJSONObject(i)
         val id = o.optString("videoId")
         if (id.isEmpty()) continue
-        val thumb = o.optJSONArray("videoThumbnails")?.optJSONObject(0)?.optString("url")
-            ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+        val thumb = o.optJSONArray("videoThumbnails")?.optJSONObject(0)?.optString("url") ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
         add(VideoItem(id, o.optString("title", "Без названия"), o.optString("author", "Автор"), o.optLong("viewCount"), o.optInt("lengthSeconds"), thumb))
     }
 }
@@ -607,5 +594,6 @@ private fun formatDuration(sec: Int): String =
 private fun formatViews(views: Long): String = when {
     views >= 1_000_000 -> "%.1f млн".format(views / 1_000_000.0)
     views >= 1_000 -> "${views / 1_000} тыс."
-    else -> "$views"
+    views > 0 -> "$views"
+    else -> "YouTube"
 }
