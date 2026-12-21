@@ -152,7 +152,7 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
     var errorText by remember { mutableStateOf<String?>(null) }
     var activeVideo by remember { mutableStateOf<VideoItem?>(null) }
 
-    val categories = listOf("Тренды", "Музыка", "Игры", "Код", "Linux", "Наука")
+    val categories = listOf("Тренды", "Музыка", "Игры", "Linux", "Наука")
 
     fun loadVideos(query: String? = null) {
         scope.launch {
@@ -202,7 +202,7 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
         AlertDialog(
             onDismissRequest = { showBetaDialog = false },
             icon = { Icon(Icons.Rounded.Warning, contentDescription = null) },
-            title = { Text("Бета-версия YouTubeUU") },
+            title = { Text("YouTubeUU v1.0.0-beta") },
             text = {
                 Text("Вы тестируете бета-версию приложения. Оно может работать нестабильно, а некоторые видео — не открываться.")
             },
@@ -424,40 +424,52 @@ fun YouTubePlayerScreen(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun YouTubeWebPlayer(videoId: String) {
-    val watchUrl = "https://m.youtube.com/watch?v=$videoId"
-    val hideUiJs = """
-        (function() {
-            var style = document.createElement(style);
-            document.head.appendChild(style);
-        })();
-    """.trimIndent()
-
-    AndroidView(
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.databaseEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                webChromeClient = WebChromeClient()
-                webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        super.onPageFinished(view, url)
-                        view?.evaluateJavascript(hideUiJs, null)
-                    }
-                }
-                loadUrl(watchUrl)
-            }
-        },
-        update = { webView ->
-            if (webView.url != watchUrl) {
-                webView.loadUrl(watchUrl)
-            }
-        },
-        modifier = Modifier.fillMaxSize()
+    // Без аккаунта: используем веб-плееры без проверки "вы не бот"
+    val playerUrls = listOf(
+        "https://piped.video/embed/$videoId",
+        "https://inv.nadeko.net/embed/$videoId",
+        "https://www.youtube-nocookie.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
     )
+    var currentUrl by remember(videoId) { mutableStateOf(playerUrls[0]) }
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                        webChromeClient = WebChromeClient()
+                        webViewClient = WebViewClient()
+                        loadUrl(currentUrl)
+                    }
+                },
+                update = { webView ->
+                    if (webView.url != currentUrl) {
+                        webView.loadUrl(currentUrl)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        // Переключатель источника, если один сервер не грузит
+        Row(
+            modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+        ) {
+            listOf("Piped", "Invidious", "YT NoCookie").forEachIndexed { idx, label ->
+                FilterChip(
+                    selected = currentUrl == playerUrls[idx],
+                    onClick = { currentUrl = playerUrls[idx] },
+                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -480,6 +492,14 @@ fun SettingsTab(themeMode: String, region: String, onThemeChange: (String) -> Un
                     FilterChip(selected = region == r, onClick = { onRegionChange(r) }, label = { Text(r) })
                 }
             }
+        }
+        item {
+            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
+            Text("О приложении", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(4.dp))
+            Text("Версия приложения: 1.0.0-beta", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Автор: drujok", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
