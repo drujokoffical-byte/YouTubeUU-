@@ -24,6 +24,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import java.io.OutputStreamWriter
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.downloader.Downloader
+import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.stream.StreamInfo
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -477,88 +485,52 @@ fun YouTubeWebPlayer(videoId: String) {
     }
 }
 
-private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
-    // 1. InnerTube IOS (часто работает без poToken и без аккаунта)
-    val clients = listOf(
-        Triple("IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
-        Triple("ANDROID_VR", "1.56.21", "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US; Quest 3)"),
-        Triple("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip")
-    )
-
-    for ((cName, cVer, ua) in clients) {
-        try {
-            val url = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
+private class SimpleDownloader : Downloader() {
+    override fun execute(request: Request): Response {
+        val conn = (URL(request.url()).openConnection() as HttpURLConnection).apply {
+            requestMethod = request.httpMethod()
+            connectTimeout = 10000
+            readTimeout = 10000
+            request.headers().forEach { (k, vals) ->
+                if (vals.isNotEmpty()) setRequestProperty(k, vals.joinToString(", "))
+            }
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+            if (request.dataToSend() != null) {
                 doOutput = true
-                connectTimeout = 8000
-                readTimeout = 8000
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", ua)
+                outputStream.use { it.write(request.dataToSend()) }
             }
-            val body = JSONObject().apply {
-                put("videoId", videoId)
-                put("contentCheckOk", true)
-                put("racyCheckOk", true)
-                put("context", JSONObject().apply {
-                    put("client", JSONObject().apply {
-                        put("clientName", cName)
-                        put("clientVersion", cVer)
-                        put("hl", "ru")
-                        put("gl", "UA")
-                    })
-                })
-            }
-            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-            val resp = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-
-            val streamingData = JSONObject(resp).optJSONObject("streamingData") ?: continue
-            // Сначала проверяем HLS (лучше всего играет в ExoPlayer)
-            val hls = streamingData.optString("hlsManifestUrl")
-            if (hls.isNotEmpty()) return@withContext hls
-            // Потом обычные форматы MP4 (аудио + видео)
-            val formats = streamingData.optJSONArray("formats")
-            if (formats != null) {
-                for (i in formats.length() - 1 downTo 0) {
-                    val u = formats.getJSONObject(i).optString("url")
-                    if (u.isNotEmpty()) return@withContext u
-                }
-            }
-        } catch (_: Exception) {}
+        }
+        val code = conn.responseCode
+        val body = try {
+            (if (code >= 400) conn.errorStream else conn.inputStream)?.bufferedReader()?.use { it.readText() } ?: ""
+        } catch (_: Exception) { "" }
+        val headers = conn.headerFields.filterKeys { it != null }
+        val msg = conn.responseMessage ?: ""
+        val latestUrl = conn.url.toString()
+        conn.disconnect()
+        return Response(code, msg, headers, body, latestUrl)
     }
+}
 
-    // 2. Резерв: Piped API
-    for (host in PIPED_INSTANCES) {
-        try {
-            val obj = JSONObject(httpGet("$host/streams/$videoId"))
-            val hls = obj.optString("hls")
-            if (hls.isNotEmpty()) return@withContext hls
-            val videos = obj.optJSONArray("videoStreams")
-            if (videos != null) {
-                for (i in 0 until videos.length()) {
-                    val v = videos.getJSONObject(i)
-                    if (!v.optBoolean("videoOnly", true)) {
-                        val u = v.optString("url")
-                        if (u.isNotEmpty()) return@withContext u
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-    }
+private var newPipeInitialized = false
 
-    // 3. Резерв: Invidious API
-    for (host in INVIDIOUS_INSTANCES) {
-        try {
-            val obj = JSONObject(httpGet("$host/api/v1/videos/$videoId"))
-            val hls = obj.optString("hlsUrl")
-            if (hls.isNotEmpty()) return@withContext hls
-            val streams = obj.optJSONArray("formatStreams")
-            if (streams != null && streams.length() > 0) {
-                val u = streams.getJSONObject(streams.length() - 1).optString("url")
-                if (u.isNotEmpty()) return@withContext u
-            }
-        } catch (_: Exception) {}
+private suspend fun fetchDirectStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
+    try {
+        if (!newPipeInitialized) {
+            NewPipe.init(SimpleDownloader(), Localization("ru", "UA"))
+            newPipeInitialized = true
+        }
+        val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
+        // Сначала пробуем HLS (отлично работает в ExoPlayer)
+        if (!info.hlsUrl.isNullOrEmpty()) return@withContext info.hlsUrl
+        // Потом обычные MP4-потоки (видео + звук)
+        val best = info.videoStreams.maxByOrNull { it.height } ?: info.videoStreams.firstOrNull()
+        if (best != null && !best.content.isNullOrEmpty()) return@withContext best.content
+        // Если есть только аудио
+        val audio = info.audioStreams.firstOrNull()
+        if (audio != null && !audio.content.isNullOrEmpty()) return@withContext audio.content
+    } catch (e: Exception) {
+        e.printStackTrace()
     }
     null
 }
