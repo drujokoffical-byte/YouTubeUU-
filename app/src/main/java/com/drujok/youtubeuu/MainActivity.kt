@@ -489,18 +489,41 @@ private suspend fun httpGet(urlString: String): String = withContext(Dispatchers
     try { conn.inputStream.bufferedReader().use { it.readText() } } finally { conn.disconnect() }
 }
 
+private val PIPED_INSTANCES = listOf(
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee"
+)
+
 private suspend fun fetchTrending(hosts: List<String>, region: String): List<VideoItem> {
     var lastError: Exception? = null
+    // 1. Сначала пробуем Piped API
+    for (host in PIPED_INSTANCES) {
+        try {
+            val arr = JSONArray(httpGet("$host/trending?region=$region"))
+            val list = parsePipedList(arr)
+            if (list.isNotEmpty()) return list
+        } catch (e: Exception) { lastError = e }
+    }
+    // 2. Резерв: Invidious
     for (host in hosts) {
         try { return parseVideoList(JSONArray(httpGet("$host/api/v1/trending?region=$region"))) }
         catch (e: Exception) { lastError = e }
     }
-    throw lastError ?: Exception("Invidious недоступен")
+    throw lastError ?: Exception("Все серверы (Piped и Invidious) недоступны")
 }
 
 private suspend fun searchVideos(hosts: List<String>, query: String): List<VideoItem> {
     val q = URLEncoder.encode(query, "UTF-8")
     var lastError: Exception? = null
+    for (host in PIPED_INSTANCES) {
+        try {
+            val obj = JSONObject(httpGet("$host/search?q=$q&filter=videos"))
+            val items = obj.optJSONArray("items") ?: continue
+            val list = parsePipedList(items)
+            if (list.isNotEmpty()) return list
+        } catch (e: Exception) { lastError = e }
+    }
     for (host in hosts) {
         try { return parseVideoList(JSONArray(httpGet("$host/api/v1/search?q=$q&type=video"))) }
         catch (e: Exception) { lastError = e }
@@ -509,6 +532,28 @@ private suspend fun searchVideos(hosts: List<String>, query: String): List<Video
 }
 
 private suspend fun fetchStreamOptions(hosts: List<String>, videoId: String): List<StreamOption> {
+    for (host in PIPED_INSTANCES) {
+        try {
+            val obj = JSONObject(httpGet("$host/streams/$videoId"))
+            val list = mutableListOf<StreamOption>()
+            val videos = obj.optJSONArray("videoStreams")
+            if (videos != null) {
+                for (i in 0 until videos.length()) {
+                    val v = videos.getJSONObject(i)
+                    if (!v.optBoolean("videoOnly", true)) {
+                        val url = v.optString("url")
+                        if (url.isNotEmpty()) list.add(StreamOption(v.optString("quality", "MP4"), url, false))
+                    }
+                }
+            }
+            val audios = obj.optJSONArray("audioStreams")
+            if (audios != null && audios.length() > 0) {
+                val url = audios.getJSONObject(0).optString("url")
+                if (url.isNotEmpty()) list.add(StreamOption("Аудио", url, true))
+            }
+            if (list.isNotEmpty()) return list
+        } catch (_: Exception) {}
+    }
     for (host in hosts) {
         try {
             val obj = JSONObject(httpGet("$host/api/v1/videos/$videoId"))
@@ -521,23 +566,27 @@ private suspend fun fetchStreamOptions(hosts: List<String>, videoId: String): Li
                     if (url.isNotEmpty()) list.add(StreamOption(s.optString("qualityLabel", "MP4"), url, false))
                 }
             }
-            val adaptive = obj.optJSONArray("adaptiveFormats")
-            if (adaptive != null) {
-                for (i in 0 until adaptive.length()) {
-                    val a = adaptive.getJSONObject(i)
-                    if (a.optString("type").startsWith("audio/")) {
-                        val url = a.optString("url")
-                        if (url.isNotEmpty()) {
-                            list.add(StreamOption("Аудио", url, true))
-                            break
-                        }
-                    }
-                }
-            }
             if (list.isNotEmpty()) return list
         } catch (_: Exception) {}
     }
     return emptyList()
+}
+
+private fun parsePipedList(arr: JSONArray): List<VideoItem> = buildList {
+    for (i in 0 until arr.length()) {
+        val o = arr.getJSONObject(i)
+        val rawUrl = o.optString("url")
+        val id = rawUrl.substringAfter("v=").substringBefore("&")
+        if (id.isEmpty()) continue
+        add(VideoItem(
+            id = id,
+            title = o.optString("title", "Без названия"),
+            author = o.optString("uploaderName", "Автор"),
+            views = o.optLong("views", 0L),
+            lengthSeconds = o.optInt("duration", 0),
+            thumbnailUrl = o.optString("thumbnail", "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+        ))
+    }
 }
 
 private fun parseVideoList(arr: JSONArray): List<VideoItem> = buildList {
