@@ -516,54 +516,49 @@ fun YouTubePlayerScreen(
     }
 }
 
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun YouTubeWebPlayer(videoId: String) {
-    val context = LocalContext.current
-    var streamUrl by remember(videoId) { mutableStateOf<String?>(null) }
-    var isLoading by remember(videoId) { mutableStateOf(true) }
-    var errorMsg by remember(videoId) { mutableStateOf<String?>(null) }
+    val watchUrl = "https://m.youtube.com/watch?v=$videoId"
+    val hideUiJs = """
+        (function() {
+            var style = document.getElementById(ytuu-clean) || document.createElement(style);
+            style.id = ytuu-clean;
+            style.innerHTML = css;
+            document.head.appendChild(style);
+        })();
+    """.trimIndent()
 
-    val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { exoPlayer.release() }
-    }
-
-    LaunchedEffect(videoId) {
-        isLoading = true
-        errorMsg = null
-        val (url, err) = fetchDirectStreamUrl(videoId)
-        streamUrl = url
-        if (streamUrl != null) {
-            exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl!!))
-            exoPlayer.prepare()
-            exoPlayer.play()
-        } else {
-            errorMsg = err ?: "Поток не найден"
-        }
-        isLoading = false
-    }
-
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim), contentAlignment = Alignment.Center) {
-        when {
-            isLoading -> CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            errorMsg != null -> Text(errorMsg!!, color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.padding(16.dp))
-            else -> AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        player = exoPlayer
-                        useController = true
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.databaseEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        cm.flush()
+                        view?.evaluateJavascript(hideUiJs, null)
                     }
-                },
-                update = { it.player = exoPlayer },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-    }
+                }
+                loadUrl(watchUrl)
+            }
+        },
+        update = { webView ->
+            if (webView.url != watchUrl) {
+                webView.loadUrl(watchUrl)
+            }
+        },
+        modifier = Modifier.fillMaxSize()
+    )
 }
 
 private class SimpleDownloader : Downloader() {
