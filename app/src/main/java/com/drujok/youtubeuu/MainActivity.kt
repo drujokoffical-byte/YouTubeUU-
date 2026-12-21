@@ -194,7 +194,25 @@ fun YouTubeUUScreen(themeMode: String, onThemeChange: (String) -> Unit) {
         Toast.makeText(context, if (exists) "Убрано из избранного" else "Добавлено в избранное", Toast.LENGTH_SHORT).show()
     }
 
+    var showBetaDialog by remember { mutableStateOf(true) }
+
     LaunchedEffect(region) { loadVideos(selectedCategory) }
+
+    if (showBetaDialog) {
+        AlertDialog(
+            onDismissRequest = { showBetaDialog = false },
+            icon = { Icon(Icons.Rounded.Warning, contentDescription = null) },
+            title = { Text("Бета-версия YouTubeUU") },
+            text = {
+                Text("Вы тестируете бета-версию приложения. Оно может работать нестабильно, а некоторые видео — не открываться.")
+            },
+            confirmButton = {
+                Button(onClick = { showBetaDialog = false }) {
+                    Text("Понятно")
+                }
+            }
+        )
+    }
 
     // Если открыт плеер — показываем полноэкранный экран как в YouTube
     activeVideo?.let { video ->
